@@ -1,0 +1,13 @@
+db-scheduler:
+  enabled: true
+  threads: 4
+  polling-interval: 100ms
+  polling-strategy: lock-and-fetch
+  immediate-execution-enabled: true
+  heartbeat-interval: 5s
+  shutdown-max-wait: 5s
+
+outbox:
+  max-attempts: 3
+  retry-base-delay: 50ms
+  retry-max-delay: 150ms

@@ -1,0 +1,38 @@
+spring:
+  application:
+    name: db-scheduler-outbox-example
+  datasource:
+    url: jdbc:postgresql://localhost:5440/outbox_template
+    username: app
+    password: app
+    hikari:
+      maximum-pool-size: 15
+      minimum-idle: 2
+      connection-timeout: 3000
+      leak-detection-threshold: 5000
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+
+db-scheduler:
+  enabled: true
+  threads: 5
+  polling-interval: 1s
+  polling-strategy: lock-and-fetch
+  immediate-execution-enabled: true
+  heartbeat-interval: 15s
+  missed-heartbeats-limit: 4
+  shutdown-max-wait: 25s
+  delete-unresolved-after: 14d
+
+outbox:
+  # Total attempts (1 initial + 7 retries: 30s -> 1m -> 2m -> 4m -> 8m -> 16m -> 30m) -> ~31-62m window before DLQ
+  max-attempts: 8
+  retry-base-delay: 30s
+  retry-max-delay: 30m
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics,prometheus
