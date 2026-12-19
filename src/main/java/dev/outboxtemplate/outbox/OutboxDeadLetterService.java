@@ -28,14 +28,14 @@ public class OutboxDeadLetterService {
     private final DeadLetterRepository deadLetterRepository;
     private final StepHistoryRepository historyRepository;
     private final OutboxStarter outboxStarter;
-    private final Map<String, OutboxLifecycleCallback> callbacksByJobType;
+    private final Map<String, OutboxJobCallback> callbacksByJobType;
     private final MeterRegistry meterRegistry;
 
     public OutboxDeadLetterService(
             DeadLetterRepository deadLetterRepository,
             StepHistoryRepository historyRepository,
             OutboxStarter outboxStarter,
-            List<OutboxLifecycleCallback> callbacks,
+            List<OutboxJobCallback> callbacks,
             MeterRegistry meterRegistry
     ) {
         this.deadLetterRepository = deadLetterRepository;
@@ -57,7 +57,7 @@ public class OutboxDeadLetterService {
      */
     @Transactional
     DeadLetterRepository.DeadLetter parkDead(
-            StepPayload payload,
+            OutboxStep step,
             String reason,
             String errorMessage,
             int attempts,
@@ -68,21 +68,21 @@ public class OutboxDeadLetterService {
         String safeReason = StepOutcome.normalizeReason(reason);
         String safeError = OutboxEngine.truncateError(errorMessage);
         DeadLetterRepository.DeadLetter dead =
-                deadLetterRepository.upsertDead(payload, safeReason, safeError, attempts);
+                deadLetterRepository.upsertDead(step, safeReason, safeError, attempts);
 
-        historyRepository.append(payload, attempts, historyOutcome, safeReason, durationMs, actor, safeError);
+        historyRepository.append(step, attempts, historyOutcome, safeReason, durationMs, actor, safeError);
 
-        OutboxLifecycleCallback callback = callbacksByJobType.get(payload.jobType());
+        OutboxJobCallback callback = callbacksByJobType.get(step.jobType());
         if (callback != null) {
-            callback.onJobDeadLettered(payload, safeError);
+            callback.onJobDeadLettered(step, safeError);
         }
         Counter.builder("outbox.steps.dead_lettered")
-                .tags(OutboxEngine.stepTags(payload, safeReason))
+                .tags(OutboxEngine.stepTags(step, safeReason))
                 .register(meterRegistry)
                 .increment();
 
         log.error("Parked dead-letter id={} aggregateId={} jobType={} step={} reason={} attempts={} failureCount={}: {}",
-                dead.id(), payload.aggregateId(), payload.jobType(), payload.stepName(),
+                dead.id(), step.aggregateId(), step.jobType(), step.stepName(),
                 safeReason, attempts, dead.failureCount(), safeError);
         return dead;
     }
@@ -93,22 +93,22 @@ public class OutboxDeadLetterService {
      * or get accidentally redriven. Crash-idempotent via {@code WHERE status = 'DEAD' RETURNING *}.
      */
     @Transactional
-    Optional<DeadLetterRepository.DeadLetter> resolveActiveIfPresent(StepPayload payload, String note) {
+    Optional<DeadLetterRepository.DeadLetter> resolveActiveIfPresent(OutboxStep step, String note) {
         Optional<DeadLetterRepository.DeadLetter> resolved =
-                deadLetterRepository.resolveActiveByKey(payload.aggregateId(), payload.jobType(), note);
+                deadLetterRepository.resolveActiveByKey(step.aggregateId(), step.jobType(), note);
         if (resolved.isEmpty()) {
             return Optional.empty();
         }
 
-        historyRepository.append(payload, 0, StepHistoryRepository.Outcome.RESOLVED,
+        historyRepository.append(step, 0, StepHistoryRepository.Outcome.RESOLVED,
                 StepOutcome.UNSPECIFIED, 0L, "system", note);
         Counter.builder("outbox.dead_letters.resolved")
-                .tags(OutboxEngine.stepTags(payload))
+                .tags(OutboxEngine.stepTags(step))
                 .register(meterRegistry)
                 .increment();
 
         log.info("Auto-resolved dead-letter id={} aggregateId={} jobType={} on completion of step={}",
-                resolved.get().id(), payload.aggregateId(), payload.jobType(), payload.stepName());
+                resolved.get().id(), step.aggregateId(), step.jobType(), step.stepName());
         return resolved;
     }
 
@@ -137,27 +137,27 @@ public class OutboxDeadLetterService {
             return Optional.empty();
         }
 
-        StepPayload payload = updated.get().toStepPayload();
+        OutboxStep step = updated.get().toOutboxStep();
         Duration delay = (staggerDelay != null && !staggerDelay.isNegative()) ? staggerDelay : Duration.ZERO;
-        boolean scheduled = outboxStarter.scheduleRedrive(payload, Instant.now().plus(delay), validOperator, validReason);
+        boolean scheduled = outboxStarter.scheduleRedrive(step, Instant.now().plus(delay), validOperator, validReason);
         if (!scheduled) {
             // Roll back markResolved() so the DLQ row stays DEAD instead of silently dropping the redrive.
             throw new IllegalStateException("Cannot redrive dead-letter id=" + deadLetterId
-                    + ": an active scheduled task already exists for " + payload.jobType() + ":" + payload.aggregateId());
+                    + ": an active scheduled task already exists for " + step.jobType() + ":" + step.aggregateId());
         }
 
-        OutboxLifecycleCallback callback = callbacksByJobType.get(payload.jobType());
+        OutboxJobCallback callback = callbacksByJobType.get(step.jobType());
         if (callback != null) {
-            callback.onJobRedriven(payload);
+            callback.onJobRedriven(step);
         }
         Counter.builder("outbox.steps.redriven")
-                .tags(OutboxEngine.stepTags(payload))
+                .tags(OutboxEngine.stepTags(step))
                 .register(meterRegistry)
                 .increment();
 
         // Omit operatorId/reason from application logs to avoid leaking PII (e.g. email); audit trail lives in DB.
         log.info("Redrove dead-letter id={} aggregateId={} jobType={} at step={}",
-                deadLetterId, payload.aggregateId(), payload.jobType(), payload.stepName());
+                deadLetterId, step.aggregateId(), step.jobType(), step.stepName());
         return updated;
     }
 
@@ -175,16 +175,16 @@ public class OutboxDeadLetterService {
             return Optional.empty();
         }
 
-        StepPayload payload = updated.get().toStepPayload();
-        historyRepository.append(payload, updated.get().attempts(),
+        OutboxStep step = updated.get().toOutboxStep();
+        historyRepository.append(step, updated.get().attempts(),
                 StepHistoryRepository.Outcome.DISCARDED, StepOutcome.UNSPECIFIED, 0L,
                 "operator:" + validOperator, validReason);
         Counter.builder("outbox.steps.discarded")
-                .tags(OutboxEngine.stepTags(payload))
+                .tags(OutboxEngine.stepTags(step))
                 .register(meterRegistry)
                 .increment();
         log.info("Discarded dead-letter id={} aggregateId={} jobType={} at step={}",
-                deadLetterId, payload.aggregateId(), payload.jobType(), payload.stepName());
+                deadLetterId, step.aggregateId(), step.jobType(), step.stepName());
         return updated;
     }
 

@@ -11,11 +11,11 @@ import dev.outboxtemplate.outbox.DeadLetterRepository;
 import dev.outboxtemplate.outbox.OutboxDeadLetterService;
 import dev.outboxtemplate.outbox.OutboxQueryService;
 import dev.outboxtemplate.outbox.OutboxStarter;
+import dev.outboxtemplate.outbox.OutboxStep;
 import dev.outboxtemplate.outbox.OutboxTestSupport;
 import dev.outboxtemplate.outbox.SimpleOutboxHandler;
 import dev.outboxtemplate.outbox.StepHistoryRepository;
 import dev.outboxtemplate.outbox.StepOutcome;
-import dev.outboxtemplate.outbox.StepPayload;
 import io.micrometer.core.instrument.MeterRegistry;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -67,7 +67,7 @@ class MultiStepOutboxIntegrationTest {
                 }
 
                 @Override
-                public StepOutcome execute(StepPayload payload) {
+                public StepOutcome execute(OutboxStep step) {
                     throw new RuntimeException("boom from uncaught handler bug");
                 }
             };
@@ -124,12 +124,12 @@ class MultiStepOutboxIntegrationTest {
 
     @Test
     void serializer_persistsCleanJsonInsteadOfJavaBinarySerialization() {
-        StepPayload payload = new StepPayload("order-1", "ORDER_FULFILLMENT", "RESERVE_INVENTORY", "{\"sku\":\"BOOK-1\"}");
-        byte[] serialized = dbSchedulerSerializer.serialize(payload);
+        OutboxStep step = OutboxStep.of("order-1", "ORDER_FULFILLMENT", "RESERVE_INVENTORY", "{\"sku\":\"BOOK-1\"}");
+        byte[] serialized = dbSchedulerSerializer.serialize(step);
         String asUtf8 = new String(serialized, StandardCharsets.UTF_8);
 
         assertThat(asUtf8).startsWith("{").contains("\"stepName\":\"RESERVE_INVENTORY\"").contains("\"aggregateId\":\"order-1\"");
-        assertThat(dbSchedulerSerializer.deserialize(StepPayload.class, serialized)).isEqualTo(payload);
+        assertThat(dbSchedulerSerializer.deserialize(OutboxStep.class, serialized)).isEqualTo(step);
     }
 
     @Test
@@ -150,9 +150,9 @@ class MultiStepOutboxIntegrationTest {
 
     @Test
     void mandatoryTransaction_callingEnqueueOutsideTransactionFailsFast() {
-        StepPayload payload = StepPayload.singleStep(UUID.randomUUID().toString(), SendReceiptHandler.JOB_TYPE);
+        OutboxStep step = OutboxStep.single(UUID.randomUUID().toString(), SendReceiptHandler.JOB_TYPE);
 
-        assertThatThrownBy(() -> outboxStarter.enqueue(payload))
+        assertThatThrownBy(() -> outboxStarter.enqueue(step))
                 .isInstanceOf(IllegalTransactionStateException.class);
         assertThat(countScheduledTasks()).isEqualTo(0L);
     }
@@ -404,13 +404,13 @@ class MultiStepOutboxIntegrationTest {
         UUID deadLetterId = deadLetterService.listActiveDead(10).get(0).id();
 
         // Schedule a fresh active task for the same (jobType, aggregateId) far enough in the future that it stays active
-        StepPayload activePayload = StepPayload.singleStep(orderId.toString(), SendReceiptHandler.JOB_TYPE);
+        OutboxStep activeStep = OutboxStep.single(orderId.toString(), SendReceiptHandler.JOB_TYPE);
         jdbc.sql("""
                 INSERT INTO scheduled_tasks (task_name, task_instance, task_data, execution_time, picked, version)
                 VALUES ('outbox-job', :instance, :data, now() + interval '1 hour', false, 1)
                 """)
-                .param("instance", activePayload.jobType() + ":" + activePayload.aggregateId())
-                .param("data", dbSchedulerSerializer.serialize(activePayload))
+                .param("instance", activeStep.jobType() + ":" + activeStep.aggregateId())
+                .param("data", dbSchedulerSerializer.serialize(activeStep))
                 .update();
 
         assertThatThrownBy(() -> deadLetterService.redrive(deadLetterId, "ops-1", "Retry while busy", Duration.ZERO))
@@ -447,8 +447,8 @@ class MultiStepOutboxIntegrationTest {
     @Test
     void secondFailureForSameAggregateAndJobType_upsertsSingleOpenDeadLetterAndIncrementsFailureCount() {
         String aggId = UUID.randomUUID().toString();
-        StepPayload step1 = new StepPayload(aggId, OrderFulfillmentService.JOB_TYPE, OrderStep.RESERVE_INVENTORY.name(), "{\"sku\":\"A\",\"amountCents\":100}");
-        StepPayload step2 = new StepPayload(aggId, OrderFulfillmentService.JOB_TYPE, OrderStep.CHARGE_PAYMENT.name(), "{\"sku\":\"A\",\"amountCents\":200}");
+        OutboxStep step1 = OutboxStep.of(aggId, OrderFulfillmentService.JOB_TYPE, OrderStep.RESERVE_INVENTORY.name(), "{\"sku\":\"A\",\"amountCents\":100}");
+        OutboxStep step2 = OutboxStep.of(aggId, OrderFulfillmentService.JOB_TYPE, OrderStep.CHARGE_PAYMENT.name(), "{\"sku\":\"A\",\"amountCents\":200}");
 
         DeadLetterRepository.DeadLetter first =
                 OutboxTestSupport.parkDead(deadLetterService, step1, "invalid reason!!", "first error", 3, "worker-1");
@@ -510,8 +510,8 @@ class MultiStepOutboxIntegrationTest {
         assertThat(resolvedRowsBefore).isEqualTo(1L);
 
         // 3. Simulate pod crash AFTER RESOLVED update but BEFORE ops.remove(): rerunning resolveActiveIfPresent is a pure no-op
-        StepPayload replayPayload = StepPayload.singleStep(orderId.toString(), SendReceiptHandler.JOB_TYPE);
-        assertThat(OutboxTestSupport.resolveActiveIfPresent(deadLetterService, replayPayload, "Crash replay")).isEmpty();
+        OutboxStep replayStep = OutboxStep.single(orderId.toString(), SendReceiptHandler.JOB_TYPE);
+        assertThat(OutboxTestSupport.resolveActiveIfPresent(deadLetterService, replayStep, "Crash replay")).isEmpty();
         long resolvedRowsAfter = historyRepository.findByAggregateId(orderId.toString()).stream()
                 .filter(e -> e.outcome() == StepHistoryRepository.Outcome.RESOLVED).count();
         assertThat(resolvedRowsAfter).isEqualTo(1L);
@@ -520,16 +520,16 @@ class MultiStepOutboxIntegrationTest {
     @Test
     void outboxQueryService_reportsActiveJobOpenDeadLetterRecentHistoryByReasonAndOldestDueGauge() {
         UUID orderId = orderService.createOrder("SKU-QRY", 1500);
-        StepPayload payload = StepPayload.singleStep(orderId.toString(), SendReceiptHandler.JOB_TYPE);
+        OutboxStep step = OutboxStep.single(orderId.toString(), SendReceiptHandler.JOB_TYPE);
 
         // Seed 1 open dead letter + 1 future active task + 1 overdue unpicked task to check oldest_due_seconds
-        OutboxTestSupport.parkDead(deadLetterService, payload, "EMAIL_BOUNCED", "550 rejected", 2, "worker-1");
+        OutboxTestSupport.parkDead(deadLetterService, step, "EMAIL_BOUNCED", "550 rejected", 2, "worker-1");
         jdbc.sql("""
                 INSERT INTO scheduled_tasks (task_name, task_instance, task_data, execution_time, picked, consecutive_failures, version)
                 VALUES ('outbox-job', :instance, :data, now() + interval '1 hour', false, 2, 1)
                 """)
-                .param("instance", payload.jobType() + ":" + payload.aggregateId())
-                .param("data", dbSchedulerSerializer.serialize(payload))
+                .param("instance", step.jobType() + ":" + step.aggregateId())
+                .param("data", dbSchedulerSerializer.serialize(step))
                 .update();
 
         OutboxQueryService.JobStatus status = queryService.status(SendReceiptHandler.JOB_TYPE, orderId.toString());
@@ -548,7 +548,7 @@ class MultiStepOutboxIntegrationTest {
         transactionTemplate.executeWithoutResult(tx -> {
             tx.setRollbackOnly();
             jdbc.sql("UPDATE scheduled_tasks SET execution_time = now() - interval '120 seconds' WHERE task_instance = :instance")
-                    .param("instance", payload.jobType() + ":" + payload.aggregateId())
+                    .param("instance", step.jobType() + ":" + step.aggregateId())
                     .update();
             assertThat(meterRegistry.get("outbox.queue.oldest_due_seconds").gauge().value()).isGreaterThanOrEqualTo(100.0);
         });
@@ -557,9 +557,9 @@ class MultiStepOutboxIntegrationTest {
     @Test
     void uncaughtHandlerException_recordsUncaughtExceptionReasonInDeadLetterHistoryAndMetrics() throws Exception {
         String aggId = UUID.randomUUID().toString();
-        StepPayload payload = StepPayload.singleStep(aggId, THROWING_JOB_TYPE);
+        OutboxStep step = OutboxStep.single(aggId, THROWING_JOB_TYPE);
 
-        transactionTemplate.executeWithoutResult(status -> assertThat(outboxStarter.enqueue(payload)).isTrue());
+        transactionTemplate.executeWithoutResult(status -> assertThat(outboxStarter.enqueue(step)).isTrue());
 
         awaitUntil(() -> deadLetterService.listActiveDead(10).size() == 1, Duration.ofSeconds(10));
         awaitUntil(() -> countScheduledTasks() == 0L, Duration.ofSeconds(5));
@@ -591,7 +591,7 @@ class MultiStepOutboxIntegrationTest {
     @Test
     void corruptNonJsonPayload_parksCleanlyInJsonbDeadLettersInsteadOfLoopingForever() throws Exception {
         UUID orderId = orderService.createOrder("SKU-900", 1000);
-        StepPayload corrupt = new StepPayload(
+        OutboxStep corrupt = OutboxStep.of(
                 orderId.toString(),
                 OrderFulfillmentService.JOB_TYPE,
                 OrderStep.RESERVE_INVENTORY.name(),

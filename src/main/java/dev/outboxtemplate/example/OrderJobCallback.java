@@ -1,18 +1,18 @@
 package dev.outboxtemplate.example;
 
-import dev.outboxtemplate.outbox.OutboxLifecycleCallback;
-import dev.outboxtemplate.outbox.StepPayload;
+import dev.outboxtemplate.outbox.OutboxJobCallback;
+import dev.outboxtemplate.outbox.OutboxStep;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.util.UUID;
 
 @Component
-public class OrderLifecycleCallback implements OutboxLifecycleCallback {
+public class OrderJobCallback implements OutboxJobCallback {
 
     private final OrderRepository orderRepository;
 
-    public OrderLifecycleCallback(OrderRepository orderRepository) {
+    public OrderJobCallback(OrderRepository orderRepository) {
         this.orderRepository = orderRepository;
     }
 
@@ -23,19 +23,19 @@ public class OrderLifecycleCallback implements OutboxLifecycleCallback {
 
     @Override
     @Transactional
-    public void onJobCompleted(StepPayload finalStep) {
+    public void onJobCompleted(OutboxStep finalStep) {
         orderRepository.markShipped(UUID.fromString(finalStep.aggregateId()));
     }
 
     @Override
     @Transactional
-    public void onJobDeadLettered(StepPayload failedStep, String errorMessage) {
+    public void onJobDeadLettered(OutboxStep failedStep, String errorMessage) {
         orderRepository.markFailed(UUID.fromString(failedStep.aggregateId()));
     }
 
     @Override
     @Transactional
-    public void onJobRedriven(StepPayload redrivenStep) {
+    public void onJobRedriven(OutboxStep redrivenStep) {
         orderRepository.markProcessingForRedrive(UUID.fromString(redrivenStep.aggregateId()));
     }
 }

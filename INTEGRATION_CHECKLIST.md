@@ -6,7 +6,7 @@
 
 ## 1. Naming & Concept Mapping (Copy-Paste Renames)
 
-- [ ] **(Optional) Rename `aggregateId` / `aggregate_id`** to your service's domain aggregate identifier (across `StepPayload`, `outbox_dead_letters`, `outbox_step_history`, MDC keys, and ops endpoints).
+- [ ] **(Optional) Rename `aggregateId` / `aggregate_id`** to your service's domain aggregate identifier (across `OutboxStep`, `outbox_dead_letters`, `outbox_step_history`, MDC keys, and ops endpoints).
 - [ ] **Rename base package** `dev.outboxtemplate.outbox` → `<company>.<service>.outbox` (keep all 12 files flat in one `outbox/` package; place domain handlers in separate feature packages like `orders/`, `notifications/` — or in package-by-layer repos, a dedicated `outboxhandler/` package alongside `rest/` & `service/`).
 - [ ] **Protect `outbox/` in `.github/CODEOWNERS`** (`src/main/java/**/outbox/**  @platform-team`) and add **ArchUnit tests** enforcing:
   1. `outbox/` NEVER imports any business/domain package (use the **exact** root package `com.<company>.<service>.outbox..` rather than `..outbox..` so domain sub-packages like `service.outbox` aren't accidentally matched).
@@ -33,7 +33,7 @@
 - [ ] **Document the hard scope boundary in the repo README / RFC (prevent engine creep):**
   - `outbox/` is **frozen infrastructure** strictly for **1-step reliable side effects, linear multi-step chains, and DLQ/redrive**.
   - Do **NOT** extend `outbox/` into a homegrown workflow engine (no DAG branching, parallel fan-out/join, saga compensation trees, or multi-week human-in-the-loop waits). If those requirements emerge later, adopt a dedicated durable-execution engine such as **Restate**, **Temporal**, or **DBOS**.
-- [ ] **Delete `example/` package** (replace with real domain `OutboxStepHandler`s and `OutboxLifecycleCallback`s).
+- [ ] **Delete `example/` package** (replace with real domain `OutboxStepHandler`s and `OutboxJobCallback`s).
 
 ---
 
@@ -99,7 +99,7 @@
   - **PR 1 (Schema + Dependency, scheduler disabled):** Liquibase/Flyway migration + `db-scheduler` dependency + `db-scheduler.enabled: false`.
   - **PR 2 (Frozen Engine, `0%` traffic):** `outbox/` package + `CODEOWNERS` + ArchUnit tests + Postgres integration tests (stub handlers); enable `db-scheduler.enabled: true`.
   - **PR 3 (Minimum Viable Ops, `0%` traffic):** ~40-line internal ops controller + the 4 alerts above.
-  - **PR 4 (First Live Traffic — Low Risk):** Wire 1 simple 1-step side effect (`SimpleOutboxHandler`, `maxAttempts = 3`, enqueued via `StepPayload.singleStep(...)`) to validate engine + DLQ + redrive live in prod.
+  - **PR 4 (First Live Traffic — Low Risk):** Wire 1 simple 1-step side effect (`SimpleOutboxHandler`, `maxAttempts = 3`, enqueued via `OutboxStep.single(...)`) to validate engine + DLQ + redrive live in prod.
   - **PR 5 (Multi-Step Canary):** Ship multi-step handlers uncalled first (Expand-and-Contract), then route behind a **sticky canary seam** (`0% → 1% → 10%` + instant `rolloutPercent = 0` & `db-scheduler.enabled = false` kill switches).
 - [ ] **Run a 5-minute staging fire drill after PR 3/4 (before prod traffic):** Deliberately force 1 test job into `outbox_dead_letters`, confirm the Slack alert fires on `outbox_steps_dead_lettered_total`, inspect `GET /dead-letters` and `GET /history`, call `POST /redrive`, and confirm it recovers end-to-end (never test redrive for the first time at 3 AM!).
 
@@ -113,7 +113,7 @@
 - [ ] **Wire OpenTelemetry span attributes:** Uncomment the `Span.current().setAttribute(...)` lines in `OutboxEngine` (`outbox.aggregate_id`, `outbox.job_type`, `outbox.step_name`, `outbox.attempt`) so your tracing backend slices latency & errors by step/job type alongside MDC logs.
 - [ ] **`scheduled_tasks.version` column:** `db-scheduler`'s own internal optimistic-lock counter (never touch it). Any domain-specific metadata belongs strictly inside `payloadJson`, keeping `outbox_dead_letters` and `outbox_step_history` 100% domain-agnostic.
 - [ ] **If a handler eventually needs a DB transaction:** NEVER annotate `OutboxStepHandler.execute()` with `@Transactional`. Instead:
-  - For terminal status updates (`COMPLETED` / `DEAD` / `REDRIVEN`), use `OutboxLifecycleCallback` (which IS `@Transactional` and runs after HTTP finishes).
+  - For terminal status updates (`COMPLETED` / `DEAD` / `REDRIVEN`), use `OutboxJobCallback` (which IS `@Transactional` and runs after HTTP finishes).
   - For mid-step DB reads/writes (e.g. fetching fresh state before HTTP or saving a downstream reference ID after HTTP), wrap **only** the short DB work in Spring's `TransactionTemplate` (or a separate `@Transactional` Spring bean) so the transaction commits in ~2 ms and is **never** open while the HTTP call is in flight.
 
 ---

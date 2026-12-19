@@ -97,7 +97,7 @@ public class OutboxQueryService {
                 .query((rs, rowNum) -> {
                     byte[] raw = rs.getBytes("task_data");
                     String stepName = raw != null
-                            ? dbSchedulerSerializer.deserialize(StepPayload.class, raw).stepName()
+                            ? dbSchedulerSerializer.deserialize(OutboxStep.class, raw).stepName()
                             : "UNKNOWN";
                     int consecutiveFailures = rs.getInt("consecutive_failures");
                     OffsetDateTime execTime = rs.getObject("execution_time", OffsetDateTime.class);

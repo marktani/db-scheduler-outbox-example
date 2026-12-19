@@ -26,5 +26,5 @@ public interface OutboxStepHandler {
     }
 
     /** Runs OUTSIDE any DB transaction. Classify transient vs. fatal errors into StepOutcome. */
-    StepOutcome execute(StepPayload payload);
+    StepOutcome execute(OutboxStep step);
 }

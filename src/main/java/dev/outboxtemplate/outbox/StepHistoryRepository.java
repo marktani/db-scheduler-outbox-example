@@ -50,7 +50,7 @@ public class StepHistoryRepository {
 
     // Package-private: only outbox/ components write audit entries; handlers communicate via StepOutcome.
     void append(
-            StepPayload payload,
+            OutboxStep step,
             int attempt,
             Outcome outcome,
             String reason,
@@ -68,9 +68,9 @@ public class StepHistoryRepository {
                     :outcome, :reason, :durationMs, :actor, :errorMessage
                 )
                 """)
-                .param("aggregateId", payload.aggregateId())
-                .param("jobType", payload.jobType())
-                .param("stepName", payload.stepName())
+                .param("aggregateId", step.aggregateId())
+                .param("jobType", step.jobType())
+                .param("stepName", step.stepName())
                 .param("attempt", attempt)
                 .param("outcome", outcome.name())
                 .param("reason", StepOutcome.normalizeReason(reason))

@@ -1,8 +1,8 @@
 package dev.outboxtemplate.example;
 
+import dev.outboxtemplate.outbox.OutboxStep;
 import dev.outboxtemplate.outbox.SimpleOutboxHandler;
 import dev.outboxtemplate.outbox.StepOutcome;
-import dev.outboxtemplate.outbox.StepPayload;
 import org.springframework.stereotype.Component;
 
 /**
@@ -31,9 +31,9 @@ public class SendReceiptHandler implements SimpleOutboxHandler {
     }
 
     @Override
-    public StepOutcome execute(StepPayload payload) {
+    public StepOutcome execute(OutboxStep step) {
         try {
-            apis.sendReceipt(payload.aggregateId(), payload.idempotencyKey());
+            apis.sendReceipt(step.aggregateId(), step.idempotencyKey());
             return new StepOutcome.Succeeded("RECEIPT_SENT", null);
         } catch (Exception ex) {
             return new StepOutcome.RetryableFailure("EMAIL_PROVIDER_UNAVAILABLE", ex.getMessage());

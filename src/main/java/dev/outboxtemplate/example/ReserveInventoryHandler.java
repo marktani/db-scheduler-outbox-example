@@ -1,8 +1,8 @@
 package dev.outboxtemplate.example;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import dev.outboxtemplate.outbox.OutboxStep;
 import dev.outboxtemplate.outbox.StepOutcome;
-import dev.outboxtemplate.outbox.StepPayload;
 import org.springframework.stereotype.Component;
 
 import java.util.Optional;
@@ -28,36 +28,36 @@ public class ReserveInventoryHandler implements OrderStepHandler {
     }
 
     @Override
-    public StepOutcome execute(StepPayload payload) {
-        Optional<OrderRepository.OrderData> parsed = OrderFulfillmentService.readOrderData(objectMapper, payload);
+    public StepOutcome execute(OutboxStep step) {
+        Optional<OrderRepository.OrderData> parsed = OrderFulfillmentService.readOrderData(objectMapper, step);
         if (parsed.isEmpty()) {
-            return new StepOutcome.FatalAbort("CORRUPT_PAYLOAD", "Corrupt OrderData JSON for order=" + payload.aggregateId());
+            return new StepOutcome.FatalAbort("CORRUPT_PAYLOAD", "Corrupt OrderData JSON for order=" + step.aggregateId());
         }
         OrderRepository.OrderData order = parsed.get();
         try {
-            apis.reserveInventory(payload.aggregateId(), order.sku(), payload.idempotencyKey());
+            apis.reserveInventory(step.aggregateId(), order.sku(), step.idempotencyKey());
             return new StepOutcome.Succeeded("INVENTORY_RESERVED", null);
         } catch (FakeEcommerceApis.InventoryRejectedException rejected) {
-            return reconcileRejection(payload, order, rejected);
+            return reconcileRejection(step, order, rejected);
         } catch (Exception transientEx) {
             return new StepOutcome.RetryableFailure("INVENTORY_API_TRANSIENT", transientEx.getMessage());
         }
     }
 
     private StepOutcome reconcileRejection(
-            StepPayload payload,
+            OutboxStep step,
             OrderRepository.OrderData order,
             Exception rejected
     ) {
         boolean alreadyReserved;
         try {
-            alreadyReserved = apis.isInventoryReserved(payload.aggregateId());
+            alreadyReserved = apis.isInventoryReserved(step.aggregateId());
         } catch (Exception readEx) {
             return new StepOutcome.RetryableFailure("RESERVATION_LOOKUP_FAILED", "Reservation lookup failed: " + readEx.getMessage());
         }
 
         if (alreadyReserved) {
-            return new StepOutcome.Reconciled("ALREADY_RESERVED", "Inventory already reserved for order=" + payload.aggregateId());
+            return new StepOutcome.Reconciled("ALREADY_RESERVED", "Inventory already reserved for order=" + step.aggregateId());
         }
         return new StepOutcome.FatalAbort("OUT_OF_STOCK", "OUT_OF_STOCK: sku=" + order.sku() + " (" + rejected.getMessage() + ")");
     }

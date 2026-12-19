@@ -48,7 +48,7 @@ public class OutboxStarter {
      * inserting into {@code scheduled_tasks} (or inject {@code EntityManager} here in prod and flush automatically).
      */
     @Transactional(propagation = Propagation.MANDATORY)
-    public boolean enqueue(StepPayload initialStep) {
+    public boolean enqueue(OutboxStep initialStep) {
         // TODO (JPA prod service): entityManager.flush();
         return schedule(initialStep, Instant.now(), StepHistoryRepository.Outcome.ENQUEUED, "producer", null);
     }
@@ -59,12 +59,12 @@ public class OutboxStarter {
      * and recording operator audit history commit or roll back atomically.
      */
     @Transactional(propagation = Propagation.MANDATORY)
-    boolean scheduleRedrive(StepPayload step, Instant runAt, String operatorId, String reason) {
+    boolean scheduleRedrive(OutboxStep step, Instant runAt, String operatorId, String reason) {
         return schedule(step, runAt, StepHistoryRepository.Outcome.REDRIVEN, "operator:" + operatorId, reason);
     }
 
     private boolean schedule(
-            StepPayload step,
+            OutboxStep step,
             Instant runAt,
             StepHistoryRepository.Outcome historyOutcome,
             String actor,

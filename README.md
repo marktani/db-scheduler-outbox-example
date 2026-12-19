@@ -11,7 +11,15 @@ Entire reusable engine = **12 flat files in `outbox/`** + **3 Postgres tables** 
 2. **`jobType`** — which use case (`"ORDER_FULFILLMENT"`, `"SEND_RECEIPT"`, etc.).
 3. **`stepName`** — which step in the chain (`"RESERVE_INVENTORY"`, `"CHARGE_PAYMENT"`, or automatic `"EXECUTE"` via `SimpleOutboxHandler` for 1-step jobs).
 
-*(Postgres `task_name` and `task_instance` are 100% hidden inside `outbox/` — `task_instance` is always `jobType:aggregateId`, enforcing at most 1 active run per `(jobType, aggregateId)`!)*
+*(Postgres `task_name` and `task_instance` are 100% hidden inside `outbox/`. `TaskDescriptor.of("outbox-job", OutboxStep.class)` only tells `db-scheduler` what type to deserialize `task_data` into — `payloadJson` is **never** part of the uniqueness key!)*
+
+### Table Uniqueness & Repeatable Runs
+
+| Table | Uniqueness | Behavior across repeated runs (`v1 → fail → v2 → succeed → v3`) |
+| :--- | :--- | :--- |
+| `scheduled_tasks` *(active queue)* | `PK (task_name, task_instance)` where `task_instance = jobType:aggregateId` | At most **1 currently active** run per `(jobType, aggregateId)`. Row is deleted on finish or `DEAD`, so later runs enqueue freely. |
+| `outbox_dead_letters` *(DLQ + archive)* | `PK (id)` + partial unique `(aggregate_id, job_type) WHERE status = 'DEAD'` | At most **1 open `DEAD` row** per `(aggregate_id, job_type)` (re-failures upsert & bump `failure_count`; a later success auto-marks it `RESOLVED`), plus unlimited closed rows. |
+| `outbox_step_history` *(audit log)* | `PK (id BIGSERIAL)` *(no uniqueness on entity)* | Pure append-only timeline of every attempt, retry, failure, redrive, and auto-resolve. |
 
 ---
 
@@ -29,7 +37,7 @@ flowchart TD
 
     Handler -->|"Succeeded / Reconciled"| Next{"More steps?"}
     Next -->|"Yes: ops.reschedule(nextStep)"| ST
-    Next -->|"No (last step): auto-RESOLVED DLQ + ops.remove()"| Done["OutboxLifecycleCallback.onJobCompleted()"]
+    Next -->|"No (last step): auto-RESOLVED DLQ + ops.remove()"| Done["OutboxJobCallback.onJobCompleted()"]
 
     Handler -->|"RetryableFailure / Exception"| Budget{"Attempts left?"}
     Budget -->|"Yes: ops.reschedule(Equal Jitter)"| ST
@@ -68,8 +76,8 @@ flowchart TD
 | `OutboxConfig.java` | Dedicated private `ObjectMapper` + `JacksonSerializer`, `TransactionAwareDataSourceProxy` client, typed `outbox.*` properties |
 | `OutboxStepHandler.java` | SPI for multi-step jobs (`jobType`, `stepName`, `nextStep`, `maxAttempts`, `execute`) |
 | `SimpleOutboxHandler.java` | Convenience SPI for 1-step side effects (`jobType`, `execute` only — defaults `stepName="EXECUTE"`, `nextStep=empty`) |
-| `OutboxLifecycleCallback.java` | Optional SPI updating your domain row on complete / dead-letter / redrive |
-| `StepPayload.java` | Lean 4-field JSON payload (`aggregateId`, `jobType`, `stepName`, `payloadJson`) |
+| `OutboxJobCallback.java` | Optional job-level SPI updating your domain row on job complete / dead-letter / redrive |
+| `OutboxStep.java` | Immutable 4-field step envelope (`aggregateId`, `jobType`, `stepName`, optional `payloadJson`) |
 | `StepOutcome.java` | Java 21 `sealed interface` with structured `reason` + `detail`: `Succeeded`, `Reconciled`, `RetryableFailure`, `FatalAbort` |
 | `OutboxEngine.java` | `db-scheduler` `CustomTask` + step chaining + auto-`RESOLVED` + backoff/DLQ `FailureHandler` + `DeadExecutionHandler` + metrics/MDC |
 | `OutboxStarter.java` | Single `@Transactional(MANDATORY)` enqueue + `afterCommit` wakeup |

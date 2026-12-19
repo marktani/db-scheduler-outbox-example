@@ -3,7 +3,7 @@ package dev.outboxtemplate.example;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import dev.outboxtemplate.outbox.OutboxStarter;
-import dev.outboxtemplate.outbox.StepPayload;
+import dev.outboxtemplate.outbox.OutboxStep;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -46,7 +46,7 @@ public class OrderFulfillmentService {
             return false;
         }
 
-        outboxStarter.enqueue(new StepPayload(
+        outboxStarter.enqueue(OutboxStep.of(
                 orderId.toString(),
                 JOB_TYPE,
                 OrderStep.RESERVE_INVENTORY.name(),
@@ -58,12 +58,12 @@ public class OrderFulfillmentService {
     @Transactional
     public boolean enqueueReceiptNotification(UUID orderId) {
         // No PII in payloadJson — handler loads/targets by aggregateId using SimpleOutboxHandler.
-        return outboxStarter.enqueue(StepPayload.singleStep(orderId.toString(), SendReceiptHandler.JOB_TYPE));
+        return outboxStarter.enqueue(OutboxStep.single(orderId.toString(), SendReceiptHandler.JOB_TYPE));
     }
 
-    public static Optional<OrderRepository.OrderData> readOrderData(ObjectMapper mapper, StepPayload payload) {
+    public static Optional<OrderRepository.OrderData> readOrderData(ObjectMapper mapper, OutboxStep step) {
         try {
-            return Optional.of(mapper.readValue(payload.payloadJson(), OrderRepository.OrderData.class));
+            return Optional.of(mapper.readValue(step.payloadJson(), OrderRepository.OrderData.class));
         } catch (JsonProcessingException e) {
             return Optional.empty();
         }

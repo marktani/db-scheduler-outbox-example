@@ -14,20 +14,20 @@ public final class OutboxTestSupport {
 
     public static DeadLetterRepository.DeadLetter parkDead(
             OutboxDeadLetterService service,
-            StepPayload payload,
+            OutboxStep step,
             String reason,
             String errorMessage,
             int attempts,
             String actor
     ) {
-        return service.parkDead(payload, reason, errorMessage, attempts, 10L, actor, StepHistoryRepository.Outcome.DEAD_LETTERED);
+        return service.parkDead(step, reason, errorMessage, attempts, 10L, actor, StepHistoryRepository.Outcome.DEAD_LETTERED);
     }
 
     public static Optional<DeadLetterRepository.DeadLetter> resolveActiveIfPresent(
             OutboxDeadLetterService service,
-            StepPayload payload,
+            OutboxStep step,
             String note
     ) {
-        return service.resolveActiveIfPresent(payload, note);
+        return service.resolveActiveIfPresent(step, note);
     }
 }

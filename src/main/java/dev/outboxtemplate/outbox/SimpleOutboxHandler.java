@@ -7,7 +7,7 @@ import java.util.Optional;
  *
  * <p>Extends {@link OutboxStepHandler} so Spring auto-discovers it into {@link OutboxEngine} with zero extra
  * wiring, while keeping {@code stepName()} and {@code nextStep()} compiler-enforced on {@link OutboxStepHandler}
- * for multi-step chains. Enqueue callers using {@link StepPayload#singleStep}.
+ * for multi-step chains. Enqueue callers using {@link OutboxStep#single}.
  */
 public interface SimpleOutboxHandler extends OutboxStepHandler {
 

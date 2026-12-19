@@ -38,8 +38,8 @@ public class DeadLetterRepository {
             String resolvedBy,
             String resolutionNote
     ) {
-        public StepPayload toStepPayload() {
-            return new StepPayload(aggregateId, jobType, failedStep, payload);
+        public OutboxStep toOutboxStep() {
+            return new OutboxStep(aggregateId, jobType, failedStep, payload);
         }
     }
 
@@ -56,7 +56,7 @@ public class DeadLetterRepository {
      * first failure inserts with {@code failure_count = 1}; subsequent failures update latest step/payload/reason/error
      * and increment {@code failure_count}.
      */
-    DeadLetter upsertDead(StepPayload payload, String reason, String errorMessage, int attempts) {
+    DeadLetter upsertDead(OutboxStep step, String reason, String errorMessage, int attempts) {
         return jdbc.sql("""
                 INSERT INTO outbox_dead_letters (
                     id, aggregate_id, job_type, failed_step,
@@ -81,10 +81,10 @@ public class DeadLetterRepository {
                 RETURNING *
                 """)
                 .param("id", UUID.randomUUID())
-                .param("aggregateId", payload.aggregateId())
-                .param("jobType", payload.jobType())
-                .param("failedStep", payload.stepName())
-                .param("payload", sanitizeJsonForJsonb(payload.payloadJson()))
+                .param("aggregateId", step.aggregateId())
+                .param("jobType", step.jobType())
+                .param("failedStep", step.stepName())
+                .param("payload", sanitizeJsonForJsonb(step.payloadJson()))
                 .param("reason", StepOutcome.normalizeReason(reason))
                 .param("errorMessage", errorMessage)
                 .param("attempts", attempts)

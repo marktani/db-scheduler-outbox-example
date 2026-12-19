@@ -13,7 +13,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Fast pure unit tests (no Spring/Docker) for OutboxEngine startup validation,
- * StepPayload guardrails, and error truncation.
+ * OutboxStep guardrails, and error truncation.
  */
 class OutboxValidationTest {
 
@@ -66,30 +66,30 @@ class OutboxValidationTest {
 
     @Test
     void indexCallbacks_rejectsDuplicateJobType() {
-        List<OutboxLifecycleCallback> callbacks = List.of(
+        List<OutboxJobCallback> callbacks = List.of(
                 callback("FLOW_A"),
                 callback("FLOW_A")
         );
 
         assertThatThrownBy(() -> OutboxEngine.indexCallbacks(callbacks))
                 .isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("Duplicate OutboxLifecycleCallback");
+                .hasMessageContaining("Duplicate OutboxJobCallback");
     }
 
     @Test
-    void stepPayload_validatesRequiredFieldsAndRefusesJavaBinarySerialization() {
-        assertThat(Serializable.class.isAssignableFrom(StepPayload.class)).isFalse();
+    void outboxStep_validatesRequiredFieldsAndRefusesJavaBinarySerialization() {
+        assertThat(Serializable.class.isAssignableFrom(OutboxStep.class)).isFalse();
 
-        StepPayload normalized = new StepPayload("agg-1", "JOB", "STEP", null);
+        OutboxStep normalized = new OutboxStep("agg-1", "JOB", "STEP", null);
         assertThat(normalized.payloadJson()).isEqualTo("{}");
 
-        assertThatThrownBy(() -> new StepPayload(" ", "JOB", "STEP", "{}"))
+        assertThatThrownBy(() -> new OutboxStep(" ", "JOB", "STEP", "{}"))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("aggregateId");
-        assertThatThrownBy(() -> new StepPayload("agg-1", null, "STEP", "{}"))
+        assertThatThrownBy(() -> new OutboxStep("agg-1", null, "STEP", "{}"))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("jobType");
-        assertThatThrownBy(() -> new StepPayload("agg-1", "JOB", "", "{}"))
+        assertThatThrownBy(() -> new OutboxStep("agg-1", "JOB", "", "{}"))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("stepName");
     }
@@ -131,8 +131,8 @@ class OutboxValidationTest {
                 {"aggregateId":"agg-1","jobType":"JOB","stepName":"STEP","payloadJson":"{}","futureField":123}
                 """;
 
-        StepPayload decoded = serializer.deserialize(StepPayload.class, jsonWithExtraField.getBytes(StandardCharsets.UTF_8));
-        assertThat(decoded).isEqualTo(new StepPayload("agg-1", "JOB", "STEP", "{}"));
+        OutboxStep decoded = serializer.deserialize(OutboxStep.class, jsonWithExtraField.getBytes(StandardCharsets.UTF_8));
+        assertThat(decoded).isEqualTo(new OutboxStep("agg-1", "JOB", "STEP", "{}"));
     }
 
     private static OutboxStepHandler stub(String jobType, String stepName, Optional<String> nextStep) {
@@ -153,25 +153,25 @@ class OutboxValidationTest {
             }
 
             @Override
-            public StepOutcome execute(StepPayload payload) {
+            public StepOutcome execute(OutboxStep step) {
                 return new StepOutcome.Succeeded();
             }
         };
     }
 
-    private static OutboxLifecycleCallback callback(String jobType) {
-        return new OutboxLifecycleCallback() {
+    private static OutboxJobCallback callback(String jobType) {
+        return new OutboxJobCallback() {
             @Override
             public String jobType() {
                 return jobType;
             }
 
             @Override
-            public void onJobCompleted(StepPayload finalStep) {
+            public void onJobCompleted(OutboxStep finalStep) {
             }
 
             @Override
-            public void onJobDeadLettered(StepPayload failedStep, String errorMessage) {
+            public void onJobDeadLettered(OutboxStep failedStep, String errorMessage) {
             }
         };
     }

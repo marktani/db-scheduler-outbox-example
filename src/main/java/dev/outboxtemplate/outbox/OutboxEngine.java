@@ -33,7 +33,7 @@ import java.util.concurrent.TimeUnit;
 /**
  * Frozen generic outbox engine backed by db-scheduler CustomTask:
  *   - Executes OutboxStepHandler OUTSIDE any DB transaction
- *   - Chains multi-step jobs via `ops.reschedule(complete, now, payload.advanceTo(next))`
+ *   - Chains multi-step jobs via `ops.reschedule(complete, now, step.advanceTo(next))`
  *   - Retries transient failures with Exponential Backoff + Equal Jitter up to per-handler maxAttempts
  *   - Auto-resolves any prior open DEAD row when a subsequent job for the same (aggregateId, jobType) finishes
  *   - Parks exhausted or FatalAbort jobs permanently in `outbox_dead_letters` (never silently dropped)
@@ -45,8 +45,8 @@ public class OutboxEngine {
     private static final int MAX_ERROR_MESSAGE_LENGTH = 2000;
 
     // Single shared task_name; task_instance = jobType:aggregateId enforces at most 1 active run per (jobType, aggregateId).
-    static final TaskDescriptor<StepPayload> TASK_DESCRIPTOR =
-            TaskDescriptor.of("outbox-job", StepPayload.class);
+    static final TaskDescriptor<OutboxStep> TASK_DESCRIPTOR =
+            TaskDescriptor.of("outbox-job", OutboxStep.class);
 
     private record HandlerKey(String jobType, String stepName) {
     }
@@ -70,7 +70,7 @@ public class OutboxEngine {
     }
 
     private final Map<HandlerKey, OutboxStepHandler> handlerRegistry;
-    private final Map<String, OutboxLifecycleCallback> callbackRegistry;
+    private final Map<String, OutboxJobCallback> callbackRegistry;
     private final OutboxConfig.Properties properties;
     private final StepHistoryRepository historyRepository;
     private final OutboxDeadLetterService deadLetterService;
@@ -79,7 +79,7 @@ public class OutboxEngine {
 
     public OutboxEngine(
             List<OutboxStepHandler> handlers,
-            List<OutboxLifecycleCallback> callbacks,
+            List<OutboxJobCallback> callbacks,
             OutboxConfig.Properties properties,
             StepHistoryRepository historyRepository,
             OutboxDeadLetterService deadLetterService,
@@ -99,35 +99,35 @@ public class OutboxEngine {
      * that drives every 1-step and multi-step outbox job.
      */
     @Bean
-    public CustomTask<StepPayload> outboxJobTask() {
+    public CustomTask<OutboxStep> outboxJobTask() {
         return Tasks.custom(TASK_DESCRIPTOR)
                 .onFailure(this::handleRetryableFailure)
                 .onDeadExecution(this::handleDeadExecution)
                 .execute(this::executeStep);
     }
 
-    private CompletionHandler<StepPayload> executeStep(TaskInstance<StepPayload> taskInstance, ExecutionContext ctx) {
-        StepPayload payload = taskInstance.getData();
+    private CompletionHandler<OutboxStep> executeStep(TaskInstance<OutboxStep> taskInstance, ExecutionContext ctx) {
+        OutboxStep step = taskInstance.getData();
         int attempt = ctx.getExecution().consecutiveFailures + 1;
         String actor = ctx.getExecution().pickedBy != null ? ctx.getExecution().pickedBy : "scheduler-worker";
         long startNanos = System.nanoTime();
 
-        MDC.put("aggregateId", payload.aggregateId());
-        MDC.put("jobType", payload.jobType());
-        MDC.put("stepName", payload.stepName());
+        MDC.put("aggregateId", step.aggregateId());
+        MDC.put("jobType", step.jobType());
+        MDC.put("stepName", step.stepName());
 
         // TODO: Attach OpenTelemetry span attributes for high-cardinality querying & latency slicing:
         // Span currentSpan = Span.current();
-        // currentSpan.setAttribute("outbox.aggregate_id", payload.aggregateId());
-        // currentSpan.setAttribute("outbox.job_type", payload.jobType());
-        // currentSpan.setAttribute("outbox.step_name", payload.stepName());
+        // currentSpan.setAttribute("outbox.aggregate_id", step.aggregateId());
+        // currentSpan.setAttribute("outbox.job_type", step.jobType());
+        // currentSpan.setAttribute("outbox.step_name", step.stepName());
         // currentSpan.setAttribute("outbox.attempt", attempt);
 
         try {
-            OutboxStepHandler handler = handlerRegistry.get(new HandlerKey(payload.jobType(), payload.stepName()));
+            OutboxStepHandler handler = handlerRegistry.get(new HandlerKey(step.jobType(), step.stepName()));
             if (handler == null) {
-                String err = "Unregistered handler for jobType=" + payload.jobType() + ", step=" + payload.stepName();
-                deadLetterService.parkDead(payload, StepOutcome.UNREGISTERED_HANDLER, err, attempt, 0L,
+                String err = "Unregistered handler for jobType=" + step.jobType() + ", step=" + step.stepName();
+                deadLetterService.parkDead(step, StepOutcome.UNREGISTERED_HANDLER, err, attempt, 0L,
                         actor, StepHistoryRepository.Outcome.FATAL_ABORTED);
                 return new CompletionHandler.OnCompleteRemove<>();
             }
@@ -135,30 +135,30 @@ public class OutboxEngine {
             StepOutcome outcome;
             try {
                 // NETWORK I/O RUNS HERE — ZERO DB CONNECTION OR TRANSACTION HELD (protects HikariCP & Postgres MVCC xmin).
-                outcome = invokeSafely(handler, payload, startNanos);
+                outcome = invokeSafely(handler, step, startNanos);
             } finally {
                 // Record latency even on uncaught timeouts/exceptions so slow failures stay visible on dashboards.
                 long elapsedMs = Duration.ofNanos(System.nanoTime() - startNanos).toMillis();
-                Timer.builder("outbox.step.duration").tags(stepTags(payload)).register(meterRegistry)
+                Timer.builder("outbox.step.duration").tags(stepTags(step)).register(meterRegistry)
                         .record(elapsedMs, TimeUnit.MILLISECONDS);
             }
             long durationMs = Duration.ofNanos(System.nanoTime() - startNanos).toMillis();
 
             return switch (outcome) {
                 case StepOutcome.Succeeded succeeded -> finishStep(
-                        payload, handler.nextStep(), attempt, durationMs, actor,
+                        step, handler.nextStep(), attempt, durationMs, actor,
                         StepHistoryRepository.Outcome.SUCCEEDED, succeeded.reason(), truncateError(succeeded.detail())
                 );
                 case StepOutcome.Reconciled reconciled -> {
-                    stepCounter("outbox.steps.reconciled", payload, reconciled.reason()).increment();
+                    stepCounter("outbox.steps.reconciled", step, reconciled.reason()).increment();
                     yield finishStep(
-                            payload, handler.nextStep(), attempt, durationMs, actor,
+                            step, handler.nextStep(), attempt, durationMs, actor,
                             StepHistoryRepository.Outcome.RECONCILED, reconciled.reason(), truncateError(reconciled.detail())
                     );
                 }
                 case StepOutcome.FatalAbort abort -> {
                     deadLetterService.parkDead(
-                            payload, abort.reason(), truncateError(abort.detail()), attempt, durationMs,
+                            step, abort.reason(), truncateError(abort.detail()), attempt, durationMs,
                             actor, StepHistoryRepository.Outcome.FATAL_ABORTED
                     );
                     yield new CompletionHandler.OnCompleteRemove<>();
@@ -173,9 +173,9 @@ public class OutboxEngine {
         }
     }
 
-    private StepOutcome invokeSafely(OutboxStepHandler handler, StepPayload payload, long startNanos) {
+    private StepOutcome invokeSafely(OutboxStepHandler handler, OutboxStep step, long startNanos) {
         try {
-            StepOutcome outcome = handler.execute(payload);
+            StepOutcome outcome = handler.execute(step);
             if (outcome == null) {
                 long ms = Duration.ofNanos(System.nanoTime() - startNanos).toMillis();
                 throw new RetryableStepException(StepOutcome.UNCAUGHT_EXCEPTION, "Handler returned null StepOutcome", ms);
@@ -194,8 +194,8 @@ public class OutboxEngine {
         }
     }
 
-    private CompletionHandler<StepPayload> finishStep(
-            StepPayload payload,
+    private CompletionHandler<OutboxStep> finishStep(
+            OutboxStep step,
             Optional<String> nextStep,
             int attempt,
             long durationMs,
@@ -204,31 +204,31 @@ public class OutboxEngine {
             String reason,
             String detail
     ) {
-        historyRepository.append(payload, attempt, outcome, reason, durationMs, actor, detail);
-        stepCounter("outbox.steps.completed", payload, reason).increment();
+        historyRepository.append(step, attempt, outcome, reason, durationMs, actor, detail);
+        stepCounter("outbox.steps.completed", step, reason).increment();
 
         if (nextStep.isPresent()) {
             // Advance step inline; db-scheduler resets consecutive_failures = 0 on Result.OK so the next step gets a fresh attempt budget.
-            StepPayload nextPayload = payload.advanceTo(nextStep.get());
-            return (complete, ops) -> ops.reschedule(complete, Instant.now(), nextPayload);
+            OutboxStep next = step.advanceTo(nextStep.get());
+            return (complete, ops) -> ops.reschedule(complete, Instant.now(), next);
         }
 
         // Final step finished (Succeeded or Reconciled): auto-resolve any prior open DEAD row for (aggregateId, jobType).
-        deadLetterService.resolveActiveIfPresent(payload, "Resolved by completion at step " + payload.stepName());
+        deadLetterService.resolveActiveIfPresent(step, "Resolved by completion at step " + step.stepName());
 
-        OutboxLifecycleCallback callback = callbackRegistry.get(payload.jobType());
+        OutboxJobCallback callback = callbackRegistry.get(step.jobType());
         if (callback != null) {
             // Intentionally NOT swallowed: if onJobCompleted throws a transient DB error, db-scheduler retries
             // the final step (which must be idempotent/reconcilable) rather than leaving domain state stuck in PROCESSING.
-            callback.onJobCompleted(payload);
+            callback.onJobCompleted(step);
         }
         return new CompletionHandler.OnCompleteRemove<>();
     }
 
-    private void handleRetryableFailure(ExecutionComplete complete, ExecutionOperations<StepPayload> ops) {
+    private void handleRetryableFailure(ExecutionComplete complete, ExecutionOperations<OutboxStep> ops) {
         var execution = complete.getExecution();
-        StepPayload payload = (StepPayload) execution.taskInstance.getData();
-        OutboxStepHandler handler = handlerRegistry.get(new HandlerKey(payload.jobType(), payload.stepName()));
+        OutboxStep step = (OutboxStep) execution.taskInstance.getData();
+        OutboxStepHandler handler = handlerRegistry.get(new HandlerKey(step.jobType(), step.stepName()));
         int defaultMax = Math.max(1, properties.maxAttempts());
         int maxAttempts = Math.max(1, handler != null ? handler.maxAttempts(defaultMax) : defaultMax);
 
@@ -242,17 +242,17 @@ public class OutboxEngine {
         if (attempt >= maxAttempts) {
             // Park durably BEFORE removing from scheduled_tasks so a pod crash never loses the dead letter.
             deadLetterService.parkDead(
-                    payload, reason, errorMessage, attempt, durationMs, actor, StepHistoryRepository.Outcome.DEAD_LETTERED);
+                    step, reason, errorMessage, attempt, durationMs, actor, StepHistoryRepository.Outcome.DEAD_LETTERED);
             ops.remove();
             return;
         }
 
         Duration backoff = nextBackoff(attempt);
-        historyRepository.append(payload, attempt, StepHistoryRepository.Outcome.RETRYABLE_FAILURE, reason, durationMs, actor, errorMessage);
-        stepCounter("outbox.steps.retried", payload, reason).increment();
+        historyRepository.append(step, attempt, StepHistoryRepository.Outcome.RETRYABLE_FAILURE, reason, durationMs, actor, errorMessage);
+        stepCounter("outbox.steps.retried", step, reason).increment();
 
         log.warn("Step failed (aggregateId={}, jobType={}, step={}, reason={}, attempt={}/{}, nextBackoffMs={}): {}",
-                payload.aggregateId(), payload.jobType(), payload.stepName(), reason, attempt, maxAttempts, backoff.toMillis(), errorMessage);
+                step.aggregateId(), step.jobType(), step.stepName(), reason, attempt, maxAttempts, backoff.toMillis(), errorMessage);
         ops.reschedule(complete, Instant.now().plus(backoff));
     }
 
@@ -280,11 +280,11 @@ public class OutboxEngine {
     }
 
     // Triggered when a worker pod crashes / stalls past missed-heartbeats-limit without finishing.
-    private void handleDeadExecution(ExecutionComplete complete, ExecutionOperations<StepPayload> ops) {
+    private void handleDeadExecution(ExecutionComplete complete, ExecutionOperations<OutboxStep> ops) {
         log.warn("Reclaiming dead execution (worker crashed / missed heartbeats): instance={}",
                 complete.getExecution().taskInstance.getId());
         deadRecoveredCounter.increment();
-        new DeadExecutionHandler.ReviveDeadExecution<StepPayload>().deadExecution(complete, ops);
+        new DeadExecutionHandler.ReviveDeadExecution<OutboxStep>().deadExecution(complete, ops);
     }
 
     static Map<HandlerKey, OutboxStepHandler> buildAndValidateHandlers(List<OutboxStepHandler> handlers) {
@@ -319,19 +319,19 @@ public class OutboxEngine {
         return Map.copyOf(registry);
     }
 
-    private Counter stepCounter(String metricName, StepPayload payload, String reason) {
-        return Counter.builder(metricName).tags(stepTags(payload, reason)).register(meterRegistry);
+    private Counter stepCounter(String metricName, OutboxStep step, String reason) {
+        return Counter.builder(metricName).tags(stepTags(step, reason)).register(meterRegistry);
     }
 
-    static Tags stepTags(StepPayload payload) {
+    static Tags stepTags(OutboxStep step) {
         // Low-cardinality tags only (never tag with aggregateId in Prometheus!).
-        return Tags.of("job_type", payload.jobType(), "step_name", payload.stepName());
+        return Tags.of("job_type", step.jobType(), "step_name", step.stepName());
     }
 
-    static Tags stepTags(StepPayload payload, String reason) {
+    static Tags stepTags(OutboxStep step, String reason) {
         return Tags.of(
-                "job_type", payload.jobType(),
-                "step_name", payload.stepName(),
+                "job_type", step.jobType(),
+                "step_name", step.stepName(),
                 "reason", StepOutcome.normalizeReason(reason)
         );
     }
@@ -343,12 +343,12 @@ public class OutboxEngine {
         return message.substring(0, MAX_ERROR_MESSAGE_LENGTH) + "... [truncated]";
     }
 
-    static Map<String, OutboxLifecycleCallback> indexCallbacks(List<OutboxLifecycleCallback> callbacks) {
-        Map<String, OutboxLifecycleCallback> map = new HashMap<>();
-        for (OutboxLifecycleCallback callback : callbacks) {
+    static Map<String, OutboxJobCallback> indexCallbacks(List<OutboxJobCallback> callbacks) {
+        Map<String, OutboxJobCallback> map = new HashMap<>();
+        for (OutboxJobCallback callback : callbacks) {
             if (map.put(callback.jobType(), callback) != null) {
                 throw new IllegalStateException(
-                        "Duplicate OutboxLifecycleCallback registered for jobType=" + callback.jobType());
+                        "Duplicate OutboxJobCallback registered for jobType=" + callback.jobType());
             }
         }
         return Map.copyOf(map);
