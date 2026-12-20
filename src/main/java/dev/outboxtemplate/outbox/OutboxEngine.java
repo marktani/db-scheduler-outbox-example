@@ -213,15 +213,16 @@ public class OutboxEngine {
             return (complete, ops) -> ops.reschedule(complete, Instant.now(), next);
         }
 
-        // Final step finished (Succeeded or Reconciled): auto-resolve any prior open DEAD row for (aggregateId, jobType).
-        deadLetterService.resolveActiveIfPresent(step, "Resolved by completion at step " + step.stepName());
-
         OutboxJobCallback callback = callbackRegistry.get(step.jobType());
         if (callback != null) {
-            // Intentionally NOT swallowed: if onJobCompleted throws a transient DB error, db-scheduler retries
-            // the final step (which must be idempotent/reconcilable) rather than leaving domain state stuck in PROCESSING.
+            // Run BEFORE auto-resolving any prior DEAD row and intentionally do NOT swallow exceptions:
+            // if onJobCompleted throws a transient DB error, db-scheduler retries the final step (must be
+            // idempotent/reconcilable) and any prior DEAD row stays DEAD until local finalization commits.
             callback.onJobCompleted(step);
         }
+
+        // Final step + callback succeeded: auto-resolve any prior open DEAD row for (aggregateId, jobType).
+        deadLetterService.resolveActiveIfPresent(step, "Resolved by completion at step " + step.stepName());
         return new CompletionHandler.OnCompleteRemove<>();
     }
 
